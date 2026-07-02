@@ -9,9 +9,8 @@ Built for the Mantle Research Challenge — Track 2: Research Tool.
 import argparse
 import json
 import sys
-import time
 from datetime import datetime, timezone
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, asdict
 from typing import Optional
 
 try:
@@ -34,21 +33,6 @@ AUDIT_MAX = 25
 HISTORY_MAX = 25
 
 # ── Data Models ────────────────────────────────────────────────────────────
-
-
-@dataclass
-class ProtocolData:
-    """Raw protocol data from DeFiLlama."""
-    name: str
-    slug: str
-    category: str
-    tvl: float
-    chain_tvl: float
-    change_7d: Optional[float]
-    change_30d: Optional[float]  # We'll compute from change_1m if available
-    chain_count: int
-    audits: int
-    listed_at: int  # Unix timestamp
 
 
 @dataclass
@@ -149,20 +133,24 @@ def score_trend(change_7d: Optional[float], change_30d: Optional[float]) -> int:
     """
     Trend Score (0-25): Positive trends = lower risk.
     
-    Combines 7d and 30d TVL changes:
-      Both positive → 25
-      Mixed → 15-20
-      Both negative → 5-10
-      Severe decline (>50%) → 0
+    Uses 7d and 30d TVL changes when available.
+    When only one is available, scores based on that alone.
+    When both available, weights 30d more heavily (0.6 vs 0.4).
     """
-    if change_7d is None and change_30d is None:
+    has_7d = change_7d is not None
+    has_30d = change_30d is not None
+
+    if not has_7d and not has_30d:
         return 12  # Neutral if no data
 
-    c7 = change_7d if change_7d is not None else 0
-    c30 = change_30d if change_30d is not None else 0
-
-    # Weight 30d more heavily (longer trend)
-    combined = (c7 * 0.4 + c30 * 0.6)
+    # If both available, weight 30d more heavily (longer trend)
+    # If only one available, use it directly
+    if has_7d and has_30d:
+        combined = change_7d * 0.4 + change_30d * 0.6
+    elif has_7d:
+        combined = change_7d
+    else:
+        combined = change_30d
 
     if combined >= 20:
         return 25
@@ -210,8 +198,7 @@ def score_history(has_exploits: bool, exploit_count: int) -> int:
     
     Tiers:
       No exploits        → 25
-      1 exploit (old)    → 10
-      1 exploit (recent) → 5
+      1 exploit          → 5
       2+ exploits        → 0
     """
     if not has_exploits:
@@ -437,6 +424,9 @@ def print_table(results: list[RiskScore], chain: str) -> None:
 
     # Summary stats
     scores = [r.total_score for r in results]
+    if not scores:
+        print("  No protocols to display.")
+        return
     low = sum(1 for s in scores if s >= 80)
     med = sum(1 for s in scores if 60 <= s < 80)
     high = sum(1 for s in scores if 40 <= s < 60)
@@ -561,8 +551,10 @@ Examples:
         "--top", type=int,
         help="Show only top N protocols by score"
     )
-
     args = parser.parse_args()
+
+    if args.top is not None and args.top < 1:
+        parser.error("--top must be a positive integer")
 
     # Fetch data
     protocols = fetch_protocols(args.chain)
@@ -588,9 +580,13 @@ Examples:
             default=str,
         )
         if args.output:
-            with open(args.output, "w") as f:
-                f.write(output)
-            print(f"✓ JSON saved to {args.output}")
+            try:
+                with open(args.output, "w", encoding="utf-8") as f:
+                    f.write(output)
+                print(f"✓ JSON saved to {args.output}")
+            except OSError as e:
+                print(f"✗ Failed to write {args.output}: {e}")
+                sys.exit(1)
         else:
             print(output)
     else:
@@ -598,16 +594,20 @@ Examples:
 
         # Generate markdown report
         md = generate_markdown(results, args.chain)
-        if args.output:
-            with open(args.output, "w") as f:
-                f.write(md)
-            print(f"✓ Report saved to {args.output}")
-        else:
-            # Always save to default location
-            default_path = "risk_report.md"
-            with open(default_path, "w") as f:
-                f.write(md)
-            print(f"✓ Report saved to {default_path}")
+        try:
+            if args.output:
+                with open(args.output, "w", encoding="utf-8") as f:
+                    f.write(md)
+                print(f"✓ Report saved to {args.output}")
+            else:
+                # Always save to default location
+                default_path = "risk_report.md"
+                with open(default_path, "w", encoding="utf-8") as f:
+                    f.write(md)
+                print(f"✓ Report saved to {default_path}")
+        except OSError as e:
+            print(f"✗ Failed to write report: {e}")
+            sys.exit(1)
 
     print("\n✅ Done!")
 
